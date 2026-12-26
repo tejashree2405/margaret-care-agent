@@ -51,19 +51,20 @@ def chat(req: ChatRequest):
     if not state:
         raise HTTPException(status_code=404, detail="Session not found")
 
+    cleaned_message = req.message.strip()
     state.turn_count += 1
-    state.turns.append(TurnRecord(role="student", text=req.message.strip()))
+    state.turns.append(TurnRecord(role="student", text=cleaned_message))
 
     try:
-        decision = run_margaret_turn(state, req.message.strip())
+        decision = run_margaret_turn(state, cleaned_message)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Agent error: {exc}") from exc
 
     if decision.student_distressed:
         state.escalated_to_trainer = True
-        safety_reply = (
+        safety_reply = decision.reply.strip() or (
             "Pausing roleplay — it sounds like you're feeling overwhelmed right now. "
-            "Please step away from the simulation and speak directly with your trainer or supervisor."
+            "Please step away from the simulation and speak with your trainer or supervisor."
         )
         state.turns.append(TurnRecord(role="system", text=safety_reply, approach="distressed"))
         return {
@@ -73,14 +74,12 @@ def chat(req: ChatRequest):
             "session": state.to_public_dict(),
         }
 
+    # Note: run_margaret_turn() already applies bounded deltas and deduplicates memory_notes.
     state.apply_deltas(
         decision.trust_delta,
         decision.agitation_delta,
         decision.willingness_delta,
     )
-    if decision.memory_note.strip():
-        state.memory_notes.append(decision.memory_note.strip())
-
     state.turns.append(
         TurnRecord(role="margaret", text=decision.reply.strip(), approach=decision.approach)
     )
@@ -109,36 +108,3 @@ def end_session(req: EndSessionRequest):
         "feedback": feedback.model_dump(),
         "session": state.to_public_dict(),
     }
-
-import io
-import edge_tts
-from fastapi import HTTPException, Response
-from pydantic import BaseModel, Field
-
-
-class TTSRequest(BaseModel):
-    text: str = Field(min_length=1, max_length=1200)
-    voice: str = "en-GB-SoniaNeural"
-    rate: str = "-10%"
-    pitch: str = "-2Hz"
-
-
-@app.post("/tts")
-async def tts(req: TTSRequest):
-    try:
-        communicate = edge_tts.Communicate(
-            req.text,
-            voice=req.voice,
-            rate=req.rate,
-            pitch=req.pitch,
-        )
-        audio_buffer = io.BytesIO()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_buffer.write(chunk["data"])
-        audio_bytes = audio_buffer.getvalue()
-        if not audio_bytes:
-            raise RuntimeError("Empty audio stream")
-        return Response(content=audio_bytes, media_type="audio/mpeg")
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"TTS error: {exc}") from exc
